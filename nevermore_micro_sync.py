@@ -6,7 +6,8 @@
 #   Mini on  -> off : Micro OFF
 #   Print started   : Micro ON (don't wait for Mini/VOC)
 #
-# Between events, speed is not touched — manual override via
+# With idle_fan_timeout configured, both fans stay off after cold idle.
+# Otherwise, between events, manual override via
 # SET_FAN_SPEED / Mainsail slider persists until next event.
 #
 # Installed as symlink: ~/klipper/klippy/extras/nevermore_micro_sync.py
@@ -18,6 +19,7 @@
 #   fan_name: nevermore_micro
 #   watch_fan: nevermore_mini_fan
 #   poll_interval: 1.0
+#   idle_fan_timeout: 1800
 
 import logging
 from . import fan
@@ -37,6 +39,9 @@ class NevermoreMicroSync:
 
         self.watch_fan_name = config.get('watch_fan', 'nevermore_mini_fan')
         self.poll_interval = config.getfloat('poll_interval', 1.0, minval=0.5)
+        self.idle_fan_timeout = config.getfloat('idle_fan_timeout', 0.0, minval=0.0)
+        self.idle_since = None
+        self.idle_fans_off = False
 
         gcode = self.printer.lookup_object('gcode')
         gcode.register_mux_command("SET_FAN_SPEED", "FAN",
@@ -56,6 +61,10 @@ class NevermoreMicroSync:
             logging.error("nevermore_micro_sync: watch_fan '%s' not found",
                           self.watch_fan_name)
             return
+        if self.idle_fan_timeout:
+            heaters = self.printer.lookup_object('heaters')
+            self.hotend = heaters.lookup_heater('extruder')
+            self.bed = heaters.lookup_heater('heater_bed')
         reactor = self.printer.get_reactor()
         reactor.register_timer(self.callback,
                                reactor.monotonic() + INITIAL_PIN_DELAY)
@@ -69,6 +78,29 @@ class NevermoreMicroSync:
     def cmd_SET_FAN_SPEED(self, gcmd):
         speed = gcmd.get_float('SPEED', 0.)
         self._set_speed(max(0., min(1., speed)))
+
+    def _keep_idle_fans_off(self, eventtime, printing, mini_on):
+        hotend_on = self.hotend.target_temp > 0.0
+        if printing or hotend_on or self.bed.target_temp > 0.0:
+            self.idle_since = None
+            if self.idle_fans_off:
+                # Preserve the Mini's forced speed when its print mode is active.
+                self.watch_fan.nevermore.set_fan_power(
+                    1.0 if hotend_on else None)
+                self.idle_fans_off = False
+            return False
+
+        if self.idle_since is None:
+            self.idle_since = eventtime
+        if eventtime - self.idle_since < self.idle_fan_timeout:
+            return False
+        # A USB reconnect or manual command can release the Mini's override.
+        if not self.idle_fans_off or mini_on:
+            self.watch_fan.nevermore.set_fan_power(0.0)
+        if self.last_speed != 0.0:
+            self._set_speed(0.0)
+        self.idle_fans_off = True
+        return True
 
     def callback(self, eventtime):
         if self.watch_fan is None:
@@ -88,6 +120,12 @@ class NevermoreMicroSync:
             printing = ps_status.get('state') in ('printing', 'paused')
         except Exception:
             printing = False
+
+        if self.idle_fan_timeout and self._keep_idle_fans_off(
+                eventtime, printing, mini_on):
+            self.prev_mini_on = False
+            self.prev_printing = False
+            return eventtime + self.poll_interval
 
         # Detect transitions and act
         if not self.prev_printing and printing:
